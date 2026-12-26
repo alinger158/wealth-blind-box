@@ -21,7 +21,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 import db
-from trading_core import 默认费率, 算费用, 校验, 买入, 卖出, 规则拒绝
+from trading_core import 费率, 算费用, 校验, 买入, 卖出, 规则拒绝
 from round_engine import 回合引擎
 
 # ---- 统一入口：把四个分支的后端合成一个 FastAPI 应用 ----
@@ -198,6 +198,69 @@ def _现实交易时段() -> tuple[bool, str]:
 # 界面版本号：每次重启服务就换一个。页面会拿自己和它比对，
 # 不一致就自动刷新——这样「你在看旧页面」这件事不会再发生。
 构建 = datetime.now(北京时间).strftime("%m-%d %H:%M:%S")
+
+# ---------------- 系统配置：管理端「系统配置」页保存的值，交易与注册都按它执行 ----------------
+系统配置默认值 = {
+    "initial_capital": 100_000.0,   # 元
+    "commission_rate": 0.03,        # %
+    "stamp_duty_rate": 0.05,        # %
+}
+
+
+def _系统配置() -> dict:
+    """读 app_config 那一行（与 ConfigOut 的字段同名）。
+
+    读不到（测试库还没建这张表 / 服务刚启动）就退回默认值，
+    保证下单、注册这些热路径永远不会因为配置读失败而报错。
+    """
+    c = db.连接()
+    try:
+        行 = c.execute(
+            "SELECT initial_capital, commission_rate, stamp_duty_rate "
+            "FROM app_config WHERE id = 1"
+        ).fetchone()
+    except sqlite3.Error:
+        行 = None
+    finally:
+        c.close()
+    if 行 is None:
+        return dict(系统配置默认值)
+    return {字段: float(行[字段]) for 字段 in 系统配置默认值}
+
+
+def _费率表() -> 费率:
+    """把配置里的百分比（0.03 表示 0.03%）换算成交易核心用的费率表。"""
+    配置 = _系统配置()
+    return 费率(
+        佣金率=配置["commission_rate"] / 100,
+        印花税率=配置["stamp_duty_rate"] / 100,
+    )
+
+
+def _用户费率(用户id: int) -> 费率:
+    """选手自己的费率：开了「费率」类盲盒的，按卡片效果打折。"""
+    基础 = _费率表()
+    c = db.连接()
+    try:
+        卡 = c.execute(
+            "SELECT effect_type, effect_value FROM boxes "
+            "WHERE user_id = ? AND opened_at <> '' ORDER BY id DESC LIMIT 1",
+            (用户id,),
+        ).fetchone()
+    except sqlite3.Error:
+        卡 = None
+    finally:
+        c.close()
+    if 卡 is None:
+        return 基础
+    if 卡["effect_type"] == "FEE_HALF":
+        return 费率(佣金率=基础.佣金率 * 卡["effect_value"],
+                   印花税率=基础.印花税率 * 卡["effect_value"],
+                   过户费率=基础.过户费率 * 卡["effect_value"])
+    if 卡["effect_type"] == "STAMP_FREE":
+        return 费率(佣金率=基础.佣金率, 印花税率=基础.印花税率 * 卡["effect_value"],
+                   过户费率=基础.过户费率)
+    return 基础
 
 # ---------------- 状态 ----------------
 账本锁 = threading.Lock()          # 改钱、改持仓、推进回合，都要排队
@@ -578,7 +641,7 @@ def _重置选手(c: sqlite3.Connection, ids: list[int]) -> None:
               f"WHERE id IN ({占位})", ids)
     c.execute(f"UPDATE positions SET quantity = 0, available_qty = 0, frozen_qty = 0,"
               f" avg_cost = 0 WHERE user_id IN ({占位})", ids)
-    for 表 in ("orders", "round_results", "accounts", "equity_points"):
+    for 表 in ("orders", "round_results", "accounts", "equity_points", "boxes"):
         c.execute(f"DELETE FROM {表} WHERE user_id IN ({占位})", ids)
 
 
@@ -697,7 +760,17 @@ def _结算并推进():
 
 
 def _机器人行动():
+    # 演示机器人是早期种下的两个选手；没种的话就静静跳过，
+    # 不要让「用户不存在」变成每场都刷屏的下单异常日志。
+    c = db.连接()
+    try:
+        存在 = {r["id"] for r in c.execute(
+            "SELECT id FROM users WHERE student_no IS NOT NULL AND student_no <> ''")}
+    finally:
+        c.close()
     for 用户id, 设定 in 机器人.items():
+        if 用户id not in 存在:
+            continue
         if 随机.random() > 设定["概率"]:
             continue
         买涨 = 当前事件()["direction"] == "BULL" or 随机.random() < 0.5
@@ -877,49 +950,63 @@ def _挑选回合事件(请求: 开赛请求) -> list[str]:
     return 候选[:需要]
 
 
+def _执行开赛(请求: 开赛请求) -> None:
+    """开赛的内部实现，调用方必须已经拿到账本锁。
+
+    单独的「开始比赛」接口和「到点自动开赛」后台任务都走这里，
+    两边的开赛行为（重置选手、发盲盒、写回比赛状态）就不会分叉。
+    """
+    global 开赛时刻, 回合事件id, 当前比赛id
+    if not 10 <= 请求.seconds <= 43200:
+        raise 规则拒绝("INVALID_ROUND_SECONDS", "每回合时长必须在 10 秒到 12 小时之间")
+    事件序 = _挑选回合事件(请求)
+    if 请求.matchId is not None:
+        c = db.连接()
+        try:
+            比赛 = c.execute("SELECT id FROM matches WHERE id = ?",
+                             (请求.matchId,)).fetchone()
+        finally:
+            c.close()
+        if 比赛 is None:
+            raise 规则拒绝("MATCH_NOT_FOUND", "要载入的比赛不存在")
+    当前比赛id = 请求.matchId
+    回合事件id = 事件序
+    起始资产.clear()
+    开赛时刻 = datetime.now(北京时间).isoformat(timespec="seconds")
+    日志.clear()
+    行情服务.engine.reset()
+    引擎.开赛(总回合数=请求.rounds, 回合毫秒=max(10, 请求.seconds) * 1000)
+    c = db.连接()
+    try:
+        # 只重置这场比赛自己的选手，别的比赛不受影响
+        选手ids = [u["id"] for u in _参赛选手(c)]
+        _重置选手(c, 选手ids)
+        # 开赛即发放盲盒：每人一张，选手在大厅点开才生效
+        _发放盲盒(c, 选手ids, 当前比赛id)
+        c.commit()
+    finally:
+        c.close()
+    if 当前比赛id is not None:
+        _写回比赛进度("ongoing")
+    _启动回放(1, 请求.seconds)
+    _快照起始资产()
+    _更新全部账户(写点=True)
+    比赛名 = _比赛名(当前比赛id)
+    日志.append(
+        f"比赛开始：共 {请求.rounds} 回合，每回合 {请求.seconds} 秒"
+        + (f"，比赛「{比赛名}」" if 比赛名 else "")
+    )
+    日志.append(f"第 1 回合：{当前事件()['title']}")
+    if 选手ids:
+        日志.append(f"已向 {len(选手ids)} 位选手发放盲盒，可在大厅开启")
+    _存比赛状态()
+
+
 @app.post("/api/v1/admin/game/start")
 def 开始比赛(请求: 开赛请求):
     """管理员配置回合数和每回合秒数；行情从对应历史事件真实回放。"""
-    global 开赛时刻, 回合事件id, 当前比赛id
     with 账本锁:
-        if not 10 <= 请求.seconds <= 43200:
-            raise 规则拒绝("INVALID_ROUND_SECONDS", "每回合时长必须在 10 秒到 12 小时之间")
-        事件序 = _挑选回合事件(请求)
-        if 请求.matchId is not None:
-            c = db.连接()
-            try:
-                比赛 = c.execute("SELECT id FROM matches WHERE id = ?",
-                                 (请求.matchId,)).fetchone()
-            finally:
-                c.close()
-            if 比赛 is None:
-                raise 规则拒绝("MATCH_NOT_FOUND", "要载入的比赛不存在")
-        当前比赛id = 请求.matchId
-        回合事件id = 事件序
-        起始资产.clear()
-        开赛时刻 = datetime.now(北京时间).isoformat(timespec="seconds")
-        日志.clear()
-        行情服务.engine.reset()
-        引擎.开赛(总回合数=请求.rounds, 回合毫秒=max(10, 请求.seconds) * 1000)
-        c = db.连接()
-        try:
-            # 只重置这场比赛自己的选手，别的比赛不受影响
-            _重置选手(c, [u["id"] for u in _参赛选手(c)])
-            c.commit()
-        finally:
-            c.close()
-        if 当前比赛id is not None:
-            _写回比赛进度("ongoing")
-        _启动回放(1, 请求.seconds)
-        _快照起始资产()
-        _更新全部账户(写点=True)
-        比赛名 = _比赛名(当前比赛id)
-        日志.append(
-            f"比赛开始：共 {请求.rounds} 回合，每回合 {请求.seconds} 秒"
-            + (f"，比赛「{比赛名}」" if 比赛名 else "")
-        )
-        日志.append(f"第 1 回合：{当前事件()['title']}")
-        _存比赛状态()
+        _执行开赛(请求)
     return 比赛状态()
 
 
@@ -990,6 +1077,73 @@ def 结束锁定():
     return 比赛状态()
 
 
+# ---------------- 定时开赛：到「开始时间」自动开赛 ----------------
+def _关掉自动开赛(比赛id: int) -> None:
+    """自动开赛失败时关掉开关，避免每 10 秒重试一次、日志刷屏。"""
+    c = db.连接()
+    try:
+        c.execute("UPDATE matches SET auto_start = 0 WHERE id = ?", (比赛id,))
+        c.commit()
+    except sqlite3.Error:
+        pass
+    finally:
+        c.close()
+
+
+def _定时开赛线程():
+    """每 10 秒看一眼：有没有「已到开始时间、还没开」的比赛。
+
+    只在这场比赛设了「自动开赛」时才动手；正在跑别的比赛时不插队，
+    等这场跑完再说，免得把选手正在操作的那一场冲掉。
+    """
+    while True:
+        time.sleep(10)
+        比赛 = None
+        try:
+            if 引擎.状态 in ("RUNNING", "PAUSED"):
+                continue
+            现在 = datetime.now(北京时间).strftime("%Y-%m-%d %H:%M:%S")
+            c = db.连接()
+            try:
+                比赛 = c.execute(
+                    "SELECT id, name, rounds, round_seconds FROM matches "
+                    "WHERE auto_start = 1 AND status = 'pending' AND start_time <= ? "
+                    "ORDER BY start_time, id LIMIT 1",
+                    (现在,),
+                ).fetchone()
+            finally:
+                c.close()
+            if 比赛 is None:
+                continue
+            请求 = 开赛请求(rounds=比赛["rounds"] or 1,
+                          seconds=比赛["round_seconds"] or 120,
+                          matchId=比赛["id"])
+            with 账本锁:
+                if 引擎.状态 in ("RUNNING", "PAUSED"):
+                    continue
+                _执行开赛(请求)
+                日志.append(f"到达开始时间，比赛「{比赛['name']}」已自动开赛")
+        except 规则拒绝 as e:
+            # 数据不全（比如可用历史事件不够）就关掉自动开赛，并在日志里说清楚原因
+            try:
+                日志.append(f"自动开赛失败（{e.code}）：{e.message}")
+                if 比赛 is not None:
+                    _关掉自动开赛(比赛["id"])
+            except Exception:  # noqa: BLE001
+                pass
+        except sqlite3.Error:
+            pass            # 数据库还没建好 / 正被占用，下一轮再看
+        except Exception as e:  # noqa: BLE001 - 后台线程不能死
+            try:
+                日志.append(f"自动开赛异常：{type(e).__name__}: {e}")
+            except Exception:  # noqa: BLE001
+                pass
+
+
+# 线程放在开赛相关函数都定义完之后启动，避免刚起来就引用到还没定义的类
+threading.Thread(target=_定时开赛线程, daemon=True).start()
+
+
 # ---------------- 账户 / 交易 ----------------
 @app.get("/api/v1/users")
 def 选手列表():
@@ -1047,7 +1201,7 @@ def 选手登录(请求: 选手登录请求):
             raise 规则拒绝("INVALID_INVITE_CODE", "邀请码无效，请向管理员确认")
         行 = c.execute("SELECT * FROM users WHERE student_no = ?", (学号,)).fetchone()
         if 行 is None:
-            开赛资金 = 10_000_000
+            开赛资金 = int(round(_系统配置()["initial_capital"] * 100))   # 元 → 分
             c.execute(
                 "INSERT INTO users (name, student_no, nickname, match_id,"
                 " cash, initial_cash, role, status) "
@@ -1200,15 +1354,86 @@ def 选手新闻():
     ]})
 
 
+# ---------------- 盲盒：开赛时每人抽一张，开箱后效果真实生效 ----------------
+盲盒卡池 = [
+    {"key": "FEE_HALF", "title": "费率五折卡",
+     "description": "本场你的佣金、印花税、过户费全部打五折。",
+     "effect_type": "FEE_HALF", "effect_value": 0.5},
+    {"key": "STAMP_FREE", "title": "免税卡",
+     "description": "本场卖出股票不收印花税。",
+     "effect_type": "STAMP_FREE", "effect_value": 0.0},
+    {"key": "CASH_BONUS_10", "title": "资金加成卡 +10%",
+     "description": "开箱立刻按你的起算本金追加 10% 现金，并计入本金。",
+     "effect_type": "CASH_BONUS", "effect_value": 0.10},
+    {"key": "CASH_BONUS_5", "title": "资金加成卡 +5%",
+     "description": "开箱立刻按你的起算本金追加 5% 现金，并计入本金。",
+     "effect_type": "CASH_BONUS", "effect_value": 0.05},
+]
+
+
+def _发放盲盒(c: sqlite3.Connection, 选手ids: list[int], 比赛id: int | None) -> None:
+    """开赛时给本场每位选手抽一张盲盒卡，等选手自己点开。"""
+    for 用户id in 选手ids:
+        卡 = 随机.choice(盲盒卡池)
+        c.execute(
+            "INSERT OR REPLACE INTO boxes (user_id, match_id, card_key, title, description,"
+            " effect_type, effect_value, opened_at) VALUES (?,?,?,?,?,?,?, '')",
+            (用户id, 比赛id, 卡["key"], 卡["title"], 卡["description"],
+             卡["effect_type"], 卡["effect_value"]),
+        )
+
+
+def _盲盒详情(行: sqlite3.Row, 已开: bool) -> dict:
+    return {
+        "id": 行["id"], "opened": 已开, "cardKey": 行["card_key"],
+        "title": 行["title"], "description": 行["description"],
+        "effectType": 行["effect_type"], "effectValue": 行["effect_value"],
+        "openedAt": 行["opened_at"],
+    }
+
+
 @app.get("/api/v1/boxes/me")
-def 我的盲盒(_: sqlite3.Row = Depends(认人)):
-    # 盲盒是活动包装层；交易/排行榜不依赖它，当前场次不发放盲盒。
-    return 成功({"box": None})
+def 我的盲盒(用户: sqlite3.Row = Depends(认人)):
+    """当前这张盲盒。没开启时只告诉你有盒子，开了才揭晓卡片。"""
+    c = db.连接()
+    try:
+        行 = c.execute("SELECT * FROM boxes WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+                       (用户["id"],)).fetchone()
+    except sqlite3.Error:
+        行 = None
+    finally:
+        c.close()
+    if 行 is None:
+        return 成功({"box": None})
+    if not 行["opened_at"]:
+        return 成功({"box": {"id": 行["id"], "opened": False}})
+    return 成功({"box": _盲盒详情(行, True)})
 
 
 @app.post("/api/v1/boxes/open")
-def 开盲盒(_: sqlite3.Row = Depends(认人)):
-    raise 规则拒绝("BOX_NOT_AVAILABLE", "本场没有可开启的盲盒")
+def 开盲盒(用户: sqlite3.Row = Depends(认人)):
+    """开启盲盒：揭晓卡片，并把效果真正写进账户 / 费率。"""
+    with 账本锁:
+        c = db.连接()
+        try:
+            行 = c.execute("SELECT * FROM boxes WHERE user_id = ? AND opened_at = ''"
+                           " ORDER BY id DESC LIMIT 1", (用户["id"],)).fetchone()
+            if 行 is None:
+                raise 规则拒绝("BOX_NOT_AVAILABLE", "本场没有可开启的盲盒")
+            if 行["effect_type"] == "CASH_BONUS":
+                账 = c.execute("SELECT initial_cash FROM users WHERE id = ?",
+                              (用户["id"],)).fetchone()
+                加 = int(round((账["initial_cash"] or 0) * 行["effect_value"]))
+                c.execute("UPDATE users SET cash = cash + ?, initial_cash = initial_cash + ?"
+                          " WHERE id = ?", (加, 加, 用户["id"]))
+            c.execute("UPDATE boxes SET opened_at = ? WHERE id = ?",
+                      (datetime.now(北京时间).isoformat(timespec="seconds"), 行["id"]))
+            _更新账户(c, 用户["id"])
+            c.commit()
+            行 = c.execute("SELECT * FROM boxes WHERE id = ?", (行["id"],)).fetchone()
+        finally:
+            c.close()
+    return 成功({"box": _盲盒详情(行, True)})
 
 
 @app.get("/api/v1/account")
@@ -1274,10 +1499,10 @@ def _单号(订单id: int) -> str:
     return f"ORD{订单id:012d}"
 
 
-def _冻结额(价格: int, 数量: int) -> int:
+def _冻结额(价格: int, 数量: int, 费率表: 费率) -> int:
     """买入挂单要冻住多少钱：成交金额 + 预估佣金。
     多冻一点没关系（撤单会全额退回），少冻会导致成交时钱不够。"""
-    return 价格 * 数量 + 算费用(价格 * 数量, False).佣金
+    return 价格 * 数量 + 算费用(价格 * 数量, False, 费率表).佣金
 
 
 @app.post("/api/v1/orders")
@@ -1322,14 +1547,15 @@ def _下单(c: sqlite3.Connection, 用户id: int, 请求: 下单请求) -> dict:
     用户 = c.execute("SELECT * FROM users WHERE id = ?", (用户id,)).fetchone()
     仓 = 取持仓(c, 用户id, 请求.symbol)
     可用现金 = 用户["cash"] - 用户["frozen_cash"]
+    费率表 = _用户费率(用户id)
 
     校验(请求.side, 限价, 请求.quantity, 可用现金,
-         仓["quantity"], 仓["available_qty"], 涨停, 跌停)
+         仓["quantity"], 仓["available_qty"], 涨停, 跌停, 费率表)
 
     能成交 = 限价 >= 市价 if 请求.side == "BUY" else 限价 <= 市价
     if not 能成交:
         # 挂单：钱（或股）先锁住，但现金和持股总数都不动 —— 只是"不能再拿去用"。
-        冻结 = _冻结额(限价, 请求.quantity) if 请求.side == "BUY" else 0
+        冻结 = _冻结额(限价, 请求.quantity, 费率表) if 请求.side == "BUY" else 0
         try:
             c.execute("INSERT INTO orders (user_id, client_order_id, symbol, side, order_type,"
                       " price, quantity, fee, frozen_amount, status, created_at)"
@@ -1356,13 +1582,13 @@ def _下单(c: sqlite3.Connection, 用户id: int, 请求: 下单请求) -> dict:
 
     if 请求.side == "BUY":
         新现金, 新持股, 新成本, 费 = 买入(用户["cash"], 仓["quantity"],
-                                          仓["avg_cost"], 市价, 请求.quantity)
+                                          仓["avg_cost"], 市价, 请求.quantity, 费率表)
         # 本回合内可自由买卖（回合结束会强制平仓，跨回合 T+1 没有意义），
         # 所以买入成交后立刻计入可卖数量，选手才能低买高卖。
         新可卖 = 仓["available_qty"] + 请求.quantity
     else:
         新现金, 新持股, 新成本, 费 = 卖出(用户["cash"], 仓["quantity"],
-                                          仓["avg_cost"], 市价, 请求.quantity)
+                                          仓["avg_cost"], 市价, 请求.quantity, 费率表)
         新可卖 = 仓["available_qty"] - 请求.quantity
 
     try:
@@ -1451,7 +1677,7 @@ def 成交明细(symbol: str | None = None, page: int = 1, pageSize: int = 20,
             # 强平免手续费，不能再按当前费率反推三费，否则会算出负数佣金
             佣 = 税 = 过户 = 0
         else:
-            费 = 算费用(金额, r["side"] == "SELL")
+            费 = 算费用(金额, r["side"] == "SELL", _用户费率(用户["id"]))
             # 三费拆分按当前费率重算，合计以库里存的为准：
             # 万一以后费率改过，也不会出现「佣金+印花税+过户费 ≠ 实收」这种对不上的账。
             佣, 税, 过户 = r["fee"] - 费.印花税 - 费.过户费, 费.印花税, 费.过户费
@@ -1569,10 +1795,11 @@ def _撮合挂单():
             数量 = 单["quantity"]
             用户 = c.execute("SELECT * FROM users WHERE id = ?", (单["user_id"],)).fetchone()
             仓 = 取持仓(c, 单["user_id"], 单["symbol"])
+            费率表 = _用户费率(单["user_id"])
 
             if 单["side"] == "BUY":
                 新现金, 新持股, 新成本, 费 = 买入(用户["cash"], 仓["quantity"],
-                                                  仓["avg_cost"], 市价, 数量)
+                                                  仓["avg_cost"], 市价, 数量, 费率表)
                 单行更新 = ("UPDATE users SET cash = ?, frozen_cash = MAX(0, frozen_cash - ?) "
                           "WHERE id = ?")
                 参数 = (新现金, 单["frozen_amount"], 单["user_id"])
@@ -1583,7 +1810,7 @@ def _撮合挂单():
                           (新持股, 数量, 新成本, 单["user_id"], 单["symbol"]))
             else:
                 新现金, 新持股, 新成本, 费 = 卖出(用户["cash"], 仓["quantity"],
-                                                  仓["avg_cost"], 市价, 数量)
+                                                  仓["avg_cost"], 市价, 数量, 费率表)
                 c.execute("UPDATE users SET cash = ? WHERE id = ?", (新现金, 单["user_id"]))
                 c.execute("UPDATE positions SET quantity = ?, frozen_qty = MAX(0, frozen_qty - ?),"
                           " avg_cost = ? WHERE user_id = ? AND symbol = ?",

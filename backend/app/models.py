@@ -56,6 +56,10 @@ class Match(Base):
     round_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=120)
     # 选手端凭这个邀请码加入本场比赛
     invite_code: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    # 到达开始时间自动开赛（沿用本场的回合数 / 每回合时长）
+    auto_start: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
 
 
 class News(Base):
@@ -78,14 +82,14 @@ class AppConfig(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     initial_capital: Mapped[float] = mapped_column(
-        Float, nullable=False, default=1_000_000
+        Float, nullable=False, default=100_000
     )
     # 费率单位为百分比，例如 0.03 表示 0.03%
     commission_rate: Mapped[float] = mapped_column(
         Float, nullable=False, default=0.03
     )
     stamp_duty_rate: Mapped[float] = mapped_column(
-        Float, nullable=False, default=0.1
+        Float, nullable=False, default=0.05
     )
     total_duration: Mapped[int] = mapped_column(Integer, nullable=False, default=60)
     round_duration: Mapped[int] = mapped_column(Integer, nullable=False, default=5)

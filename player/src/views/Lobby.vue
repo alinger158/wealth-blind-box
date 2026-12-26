@@ -73,6 +73,22 @@
       </section>
     </div>
 
+    <!-- 盲盒 -->
+    <section v-if="box" class="card box-card">
+      <h2 class="section-title">我的盲盒</h2>
+      <template v-if="box.opened">
+        <div class="box-opened">
+          <h3 class="box-title">{{ box.title }}</h3>
+          <el-tag size="small" type="success">已开启</el-tag>
+        </div>
+        <p class="box-desc">{{ box.description }}</p>
+      </template>
+      <template v-else>
+        <p class="box-desc">这场比赛你有一张盲盒卡，开启后立刻生效，先到不一定先得。</p>
+        <el-button type="primary" :loading="opening" @click="openBox">开启盲盒</el-button>
+      </template>
+    </section>
+
     <!-- 排行榜速览 -->
     <section class="card ranking-card">
       <h2 class="section-title">排行榜速览</h2>
@@ -100,8 +116,8 @@
 
 <script setup>
 import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
-import { ElNotification } from 'element-plus'
-import { gameApi, tradeApi, rankingApi } from '@/api/modules.js'
+import { ElMessage, ElNotification } from 'element-plus'
+import { gameApi, tradeApi, rankingApi, boxApi } from '@/api/modules.js'
 import { appState, setGame, setAccount } from '@/stores/app.js'
 import { fmtDuration, fmtMoney, fmtPct, fmtSignedYuan, trendClass } from '@/utils/format.js'
 import Tip from '@/components/Tip.vue'
@@ -110,6 +126,8 @@ const game = computed(() => appState.game)
 const account = computed(() => appState.account)
 const ranking = ref([])
 const remainMs = ref(0)
+const box = ref(null)
+const opening = ref(false)
 // 记住上一次看到的回合序号，用来判断「刚结算完」并弹出强平提示
 const 已知回合 = ref(0)
 
@@ -172,6 +190,30 @@ async function refreshRanking() {
   }
 }
 
+async function refreshBox() {
+  try {
+    const data = await boxApi.me()
+    box.value = data.box || null
+  } catch {
+    /* noop */
+  }
+}
+
+async function openBox() {
+  opening.value = true
+  try {
+    const data = await boxApi.open()
+    box.value = data.box || null
+    ElMessage.success(`开出「${data.box?.title || '盲盒'}」`)
+    // 资金类盲盒会立刻改现金，顺手把账户刷新了，别让选手以为没生效
+    await refreshAccount()
+  } catch {
+    /* 请求拦截器已提示 */
+  } finally {
+    opening.value = false
+  }
+}
+
 // 排行榜中高亮当前选手，避免选手找不到自己的名次
 function isMe(row) {
   return Boolean(appState.user && Number(row.userId) === Number(appState.user.id))
@@ -185,6 +227,7 @@ onMounted(() => {
   refreshGame()
   refreshAccount()
   refreshRanking()
+  refreshBox()
   // 本地每秒递减倒计时，服务端状态每 5 秒回源校正
   timer = setInterval(() => {
     // 仅比赛进行中本地递减；暂停/结算时倒计时冻结，等待服务端回源
@@ -196,6 +239,7 @@ onMounted(() => {
     refreshGame()
     refreshAccount()
     refreshRanking()
+    refreshBox()
   }, 5000)
 })
 
@@ -297,6 +341,22 @@ onBeforeUnmount(() => {
 
 .me-tag {
   margin-left: 6px;
+}
+
+.box-opened {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+.box-title {
+  margin: 0;
+  font-size: 18px;
+}
+.box-desc {
+  margin: 0 0 10px;
+  color: var(--color-text-secondary);
+  line-height: 1.7;
 }
 
 :deep(.rank-row-me) {

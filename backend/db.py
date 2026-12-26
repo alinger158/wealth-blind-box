@@ -104,6 +104,20 @@ CREATE TABLE IF NOT EXISTS game_state (
     logs         TEXT    NOT NULL DEFAULT '[]'    -- JSON：最近若干条比赛日志
 );
 
+-- 盲盒：开赛时给每位选手抽一张，选手点开后才揭晓并生效。
+CREATE TABLE IF NOT EXISTS boxes (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id      INTEGER NOT NULL,
+    match_id     INTEGER,                            -- 属于哪场比赛（练习场为空）
+    card_key     TEXT    NOT NULL,
+    title        TEXT    NOT NULL,
+    description  TEXT    NOT NULL,
+    effect_type  TEXT    NOT NULL,                   -- CASH_BONUS / FEE_HALF / STAMP_FREE
+    effect_value REAL    NOT NULL DEFAULT 0,
+    opened_at    TEXT    NOT NULL DEFAULT '',        -- 空 = 还没开
+    UNIQUE (user_id, match_id)
+);
+
 -- 运行监控：每天一行的汇总（请求量、错误数、日活、在线峰值）。
 -- 内存里实时统计，每几秒落一次库，重启后历史曲线还在。
 CREATE TABLE IF NOT EXISTS traffic_daily (

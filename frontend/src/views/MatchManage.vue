@@ -28,6 +28,14 @@
           {{ formatTime(row.start_time) }}
         </template>
       </el-table-column>
+      <el-table-column label="自动开赛" width="110" align="center">
+        <template #default="{ row }">
+          <el-tag v-if="row.auto_start" type="warning" disable-transitions>
+            已开启
+          </el-tag>
+          <span v-else class="form-tip">关闭</span>
+        </template>
+      </el-table-column>
       <el-table-column label="当前轮次" width="110" align="center">
         <template #default="{ row }">第 {{ row.current_round }} 轮</template>
       </el-table-column>
@@ -156,6 +164,12 @@
             clearable
           />
         </el-form-item>
+        <el-form-item label="自动开赛">
+          <el-switch v-model="form.auto_start" />
+          <span class="form-tip unit">
+            开启后到达开始时间自动按本场回合数 / 时长开赛，不用手动点「开始比赛」
+          </span>
+        </el-form-item>
         <el-form-item label="当前轮次" prop="current_round">
           <el-input-number
             v-model="form.current_round"
@@ -223,6 +237,7 @@ const form = reactive({
   rounds: 3,
   round_minutes: 30,
   invite_code: '',
+  auto_start: false,
 })
 const isEdit = computed(() => form.id !== null)
 
@@ -289,6 +304,7 @@ function openCreate() {
   form.rounds = 3
   form.round_minutes = 30
   form.invite_code = ''
+  form.auto_start = false
   dialogVisible.value = true
 }
 
@@ -300,6 +316,7 @@ function openEdit(row) {
   form.rounds = row.rounds || 1
   form.round_minutes = Math.max(1, Math.round((row.round_seconds || 120) / 60))
   form.invite_code = row.invite_code || ''
+  form.auto_start = Boolean(row.auto_start)
   dialogVisible.value = true
 }
 
@@ -320,6 +337,7 @@ async function handleSubmit() {
       rounds: form.rounds,
       round_seconds: form.round_minutes * 60,
       invite_code: form.invite_code.trim(),
+      auto_start: form.auto_start,
     }
     if (isEdit.value) {
       await updateMatch(form.id, payload)

@@ -13,9 +13,9 @@ router = APIRouter(
 )
 
 DEFAULT_CONFIG = {
-    "initial_capital": 1_000_000.0,
-    "commission_rate": 0.03,
-    "stamp_duty_rate": 0.1,
+    "initial_capital": 100_000.0,   # 10 万元，与新注册选手实际到账一致
+    "commission_rate": 0.03,        # 万分之三
+    "stamp_duty_rate": 0.05,        # 万分之五（现行 A 股卖出印花税）
     "total_duration": 60,
     "round_duration": 5,
 }

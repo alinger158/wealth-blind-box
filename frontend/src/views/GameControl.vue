@@ -61,6 +61,14 @@
             </el-form-item>
           </el-form>
           <el-alert
+            v-if="自动开赛提示"
+            :title="自动开赛提示"
+            type="warning"
+            :closable="false"
+            show-icon
+            style="margin-bottom: 12px"
+          />
+          <el-alert
             title="比赛按设定的回合时长推进，回合结束会强制平仓；行情来自真实历史数据回放。"
             type="info"
             :closable="false"
@@ -154,6 +162,14 @@ const 事件提示 = computed(() => {
 })
 const statusLabel = (s) =>
   ({ pending: '未开始', ongoing: '进行中', finished: '已结束' })[s] || s
+
+// 选中的这场是否已经设了定时开赛：设了就在页面上明说，避免管理员以为「没反应」
+const 自动开赛提示 = computed(() => {
+  const item = matches.value.find((m) => m.id === form.matchId)
+  if (!item || !item.auto_start || item.status !== 'pending') return ''
+  const 时间 = String(item.start_time || '').replace('T', ' ').slice(0, 16)
+  return `本场已设定 ${时间} 自动开赛，到点会按 ${item.rounds} 回合 × ${Math.round(item.round_seconds / 60)} 分钟自动开始`
+})
 
 const STATUS = {
   IDLE: '未开始',

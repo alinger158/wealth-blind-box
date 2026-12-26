@@ -41,6 +41,12 @@ export const newsApi = {
   list: (params) => request('GET', '/news', { params })
 }
 
+// 7.1 盲盒
+export const boxApi = {
+  me: () => request('GET', '/boxes/me'),
+  open: () => request('POST', '/boxes/open')
+}
+
 // 8. 排行榜
 export const rankingApi = {
   list: (params) => request('GET', '/ranking', { params })

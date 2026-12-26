@@ -58,6 +58,13 @@ def migrate_schema() -> None:
                     "VARCHAR(32) NOT NULL DEFAULT ''"
                 )
             )
+        if "auto_start" not in match_columns:
+            conn.execute(
+                text(
+                    "ALTER TABLE matches ADD COLUMN auto_start "
+                    "BOOLEAN NOT NULL DEFAULT 0"
+                )
+            )
 
 
 def seed_data() -> None:

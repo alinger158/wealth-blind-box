@@ -63,6 +63,9 @@ class MatchBase(BaseModel):
     invite_code: str = Field(
         default="", max_length=32, description="选手邀请码，选手端凭它加入"
     )
+    auto_start: bool = Field(
+        default=False, description="到达开始时间自动开赛"
+    )
     expected_end: datetime | None = Field(
         default=None, description="预计结束时间（开始时间 + 回合数 × 每回合时长）"
     )
@@ -91,17 +94,7 @@ class MatchUpdate(BaseModel):
     rounds: int | None = Field(default=None, ge=1, le=50)
     round_seconds: int | None = Field(default=None, ge=10, le=43200)
     invite_code: str | None = Field(default=None, max_length=32)
-    status: MatchStatus | None = None
-class MatchCreate(MatchBase):
-    """新建比赛，状态由后端固定为 pending（未开始）。"""
-
-
-class MatchUpdate(BaseModel):
-    """编辑 / 状态变更，只更新传入的字段。"""
-
-    name: str | None = Field(default=None, min_length=2, max_length=100)
-    start_time: datetime | None = None
-    current_round: int | None = Field(default=None, ge=1)
+    auto_start: bool | None = None
     status: MatchStatus | None = None
 
 
