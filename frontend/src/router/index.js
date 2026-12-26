@@ -40,6 +40,12 @@ const routes = [
     component: () => import('../views/ConfigManage.vue'),
     meta: { title: '系统配置' },
   },
+  {
+    path: '/monitor',
+    name: 'monitor',
+    component: () => import('../views/Monitor.vue'),
+    meta: { title: '运行监控' },
+  },
 ]
 
 const router = createRouter({

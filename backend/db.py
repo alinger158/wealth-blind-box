@@ -103,6 +103,33 @@ CREATE TABLE IF NOT EXISTS game_state (
     round_events TEXT    NOT NULL DEFAULT '[]',   -- JSON：每个回合用哪条历史事件（重启后不能重挑）
     logs         TEXT    NOT NULL DEFAULT '[]'    -- JSON：最近若干条比赛日志
 );
+
+-- 运行监控：每天一行的汇总（请求量、错误数、日活、在线峰值）。
+-- 内存里实时统计，每几秒落一次库，重启后历史曲线还在。
+CREATE TABLE IF NOT EXISTS traffic_daily (
+    day          TEXT    PRIMARY KEY,            -- YYYY-MM-DD（北京时间）
+    requests     INTEGER NOT NULL DEFAULT 0,
+    errors       INTEGER NOT NULL DEFAULT 0,
+    dau          INTEGER NOT NULL DEFAULT 0,
+    peak_online  INTEGER NOT NULL DEFAULT 0
+);
+
+-- 日活去重表：一个人一天只记一行，重启、重复登录都不会把日活算多。
+CREATE TABLE IF NOT EXISTS traffic_users (
+    day          TEXT    NOT NULL,
+    user_id      INTEGER NOT NULL,
+    PRIMARY KEY (day, user_id)
+);
+
+-- 接口维度的每日汇总：哪天哪个接口被调了多少次、平均多慢、错了几次。
+CREATE TABLE IF NOT EXISTS traffic_endpoints (
+    day          TEXT    NOT NULL,
+    path         TEXT    NOT NULL,
+    count        INTEGER NOT NULL DEFAULT 0,
+    ms           REAL    NOT NULL DEFAULT 0,
+    errors       INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, path)
+);
 """
 
 

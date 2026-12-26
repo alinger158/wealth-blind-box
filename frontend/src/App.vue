@@ -11,6 +11,7 @@
         <el-menu-item index="/matches">比赛管理</el-menu-item>
         <el-menu-item index="/news">新闻管理</el-menu-item>
         <el-menu-item index="/config">系统配置</el-menu-item>
+        <el-menu-item index="/monitor">运行监控</el-menu-item>
       </el-menu>
     </el-aside>
 

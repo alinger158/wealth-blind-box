@@ -95,7 +95,7 @@ npm run dev
 各分支第一次拉取：
 
 ```bash
-git clone https://github.com/liushengwen158-source/wealth-blind-box.git
+git clone https://github.com/alinger158/wealth-blind-box.git
 git checkout feat/market-event   # 换成自己负责的分支
 ```
 

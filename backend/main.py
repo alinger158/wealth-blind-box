@@ -42,9 +42,11 @@ from app.ranking import (
     build_router as build_ranking_router,
 )
 from app.ranking.errors import ApiError as 排行接口错误
+from app.metrics import 监控器, 该忽略, 路径归并
 from app.routers import auth as 管理端认证
 from app.routers import config as 管理端配置
 from app.routers import matches as 管理端比赛
+from app.routers import monitoring as 管理端监控
 from app.routers import news as 管理端新闻
 from app.routers import users as 管理端用户
 from app.security import create_token_for, decode_token as 解JWT
@@ -63,17 +65,88 @@ db.初始化()
 榜单推送 = RankingHub(send_timeout_seconds=榜单配置.send_timeout_seconds)
 
 
+def _从请求头认人(scope) -> tuple[int | None, str]:
+    """中间件里顺手解一下 JWT，用来算在线人数和日活；解不出来就当匿名请求。"""
+    for 名, 值 in scope.get("headers", []):
+        if 名 == b"authorization":
+            文本 = 值.decode("latin-1")
+            if 文本.lower().startswith("bearer "):
+                try:
+                    载荷 = 解JWT(文本[7:])
+                except Exception:  # noqa: BLE001 - 过期/伪造的 token 交给正常鉴权去拒绝
+                    return None, ""
+                try:
+                    用户id = int(载荷.get("sub", 0))
+                except (TypeError, ValueError):
+                    return None, ""
+                return (用户id or None), str(载荷.get("role", ""))
+            break
+    return None, ""
+
+
+class 监控中间件:
+    """统计并发数、QPS、耗时、日活，以及当前有多少个 WebSocket 连着。"""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "websocket":
+            监控器.连接WS()
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                监控器.断开WS()
+            return
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        路径 = 路径归并(scope.get("path", ""))
+        if 该忽略(路径):
+            await self.app(scope, receive, send)
+            return
+
+        用户id, 角色 = _从请求头认人(scope)
+        开始 = 监控器.请求开始()
+        状态码 = 0
+
+        async def 记录状态(message):
+            nonlocal 状态码
+            if message["type"] == "http.response.start":
+                状态码 = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, 记录状态)
+        finally:
+            监控器.请求结束(路径, 状态码, 开始, 用户id, 角色)
+
+
+async def _定时落库(停止: asyncio.Event):
+    """每 5 秒把当天的汇总写进 SQLite，进程被杀也最多丢 5 秒的数字。"""
+    while not 停止.is_set():
+        await asyncio.sleep(5)
+        try:
+            监控器.落库()
+        except Exception:  # noqa: BLE001 - 监控失败不能影响业务线程
+            pass
+
+
 @asynccontextmanager
 async def 生命周期(application: FastAPI):
     # 管理端用 SQLAlchemy 建 matches/news/app_config；交易/行情表由 db.初始化() 建好。
     Base.metadata.create_all(bind=sqlalchemy_engine)
     migrate_schema()
     seed_data()
+    # 监控：把今天已落库的数字装回内存，重启不会把当天的请求量/日活清零
+    监控器.恢复()
 
     停止 = asyncio.Event()
     任务 = [
         asyncio.create_task(market_ticker(行情服务, 行情推送), name="market-ticker"),
         asyncio.create_task(榜单服务.run_pusher(榜单推送, 停止), name="ranking-pusher"),
+        asyncio.create_task(_定时落库(停止), name="metrics-flusher"),
     ]
     try:
         yield
@@ -82,6 +155,8 @@ async def 生命周期(application: FastAPI):
         for t in 任务:
             t.cancel()
         await asyncio.gather(*任务, return_exceptions=True)
+        # 关停前再落一次库，正常重启/Ctrl+C 不会丢掉最后几秒的统计
+        监控器.落库()
 
 
 app = FastAPI(title="财富盲盒 · 统一后端", version="2.0.0", lifespan=生命周期)
@@ -92,6 +167,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# 放在最外层：连 401、404 也要算进请求量和错误率
+app.add_middleware(监控中间件)
 
 # 管理端（沿用原来的 /api/auth、/api/users 等路径，前端不用改）
 app.include_router(管理端认证.router)
@@ -99,6 +176,7 @@ app.include_router(管理端用户.router)
 app.include_router(管理端比赛.router)
 app.include_router(管理端配置.router)
 app.include_router(管理端新闻.router)
+app.include_router(管理端监控.router)
 # 行情回放（/api/v1/events、/market/*、/ws/market）
 app.include_router(行情路由)
 # 公用排行榜（/api/v1/ranking、/ws/ranking）
