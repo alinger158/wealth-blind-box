@@ -90,6 +90,9 @@
             <el-descriptions-item label="比赛" :span="2">
               {{ state.matchName || '未绑定比赛（练习场 / 尚未开始）' }}
             </el-descriptions-item>
+            <el-descriptions-item label="报名人数">
+              {{ state.playerCount ?? 0 }} 人
+            </el-descriptions-item>
             <el-descriptions-item label="当前回合">
               {{ state.roundIndex || 0 }} / {{ state.totalRounds || 0 }}
             </el-descriptions-item>
@@ -264,14 +267,9 @@ async function start() {
     return
   }
   if (state.matchId && state.matchId !== form.matchId) {
-    try {
-      await ElMessageBox.confirm(
-        '当前正在跑另一场比赛。直接开赛会先结束它，并重置新比赛选手的资金和成绩，确定吗？',
-        '切换比赛'
-      )
-    } catch {
-      return
-    }
+    // 后台只允许一场同时在跑：换场必须先结束当前这场，避免两场比赛互相改数据
+    ElMessage.warning('当前还有一场比赛正在进行，请先结束它，再开新的一场')
+    return
   }
   return run(
     () => call('post', '/v1/admin/game/start', {
@@ -285,8 +283,12 @@ async function start() {
 }
 
 function practice() {
+  if (state.matchId) {
+    ElMessage.warning('比赛正在进行，请先结束它再进练习模式')
+    return
+  }
   return run(
-    () => call('post', '/v1/admin/game/practice', { matchId: form.matchId }),
+    () => call('post', '/v1/admin/game/practice', {}),
     '练习模式已开始'
   )
 }

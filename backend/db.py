@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS orders (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     order_id        TEXT,                  -- 对外的单号，形如 ORD000000000012（契约要求字符串）
     user_id         INTEGER NOT NULL,
+    match_id        INTEGER,               -- 属于哪场比赛（练习场为空），导出/对账按它过滤
     client_order_id TEXT NOT NULL,
     symbol          TEXT NOT NULL,
     side            TEXT NOT NULL,
@@ -59,6 +60,7 @@ CREATE TABLE IF NOT EXISTS orders (
 CREATE TABLE IF NOT EXISTS round_results (
     user_id      INTEGER NOT NULL,
     round_index  INTEGER NOT NULL,
+    match_id     INTEGER,                 -- 属于哪场比赛，避免不同场次成绩混在一起
     start_equity INTEGER NOT NULL,        -- 本回合开始时的总资产
     end_equity   INTEGER NOT NULL,        -- 强制平仓后的总资产
     pnl          INTEGER NOT NULL,
@@ -204,9 +206,11 @@ def 初始化():
     _补列(c, "orders", [("order_id", "TEXT"),
                         ("order_type", "TEXT NOT NULL DEFAULT 'LIMIT'"),
                         ("filled_qty", "INTEGER NOT NULL DEFAULT 0"),
-                        ("frozen_amount", "INTEGER NOT NULL DEFAULT 0")])
+                        ("frozen_amount", "INTEGER NOT NULL DEFAULT 0"),
+                        ("match_id", "INTEGER")])
     _补列(c, "round_results", [("settled_at", "TEXT NOT NULL DEFAULT ''"),
-                               ("event_id", "TEXT NOT NULL DEFAULT ''")])
+                               ("event_id", "TEXT NOT NULL DEFAULT ''"),
+                               ("match_id", "INTEGER")])
     _补列(c, "game_state", [("round_events", "TEXT NOT NULL DEFAULT '[]'"),
                             ("paused_by_market", "INTEGER NOT NULL DEFAULT 0"),
                             ("match_id", "INTEGER")])

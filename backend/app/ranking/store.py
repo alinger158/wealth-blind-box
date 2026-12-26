@@ -46,7 +46,7 @@ SELECT
 FROM accounts a
 JOIN users u ON u.id = a.user_id
 LEFT JOIN drawdown d ON d.user_id = a.user_id
-WHERE u.role = 'PLAYER' AND u.status = 'ACTIVE'
+WHERE u.role = 'PLAYER' AND u.status = 'ACTIVE' AND u.match_id = ?
 """
 
 
@@ -66,10 +66,14 @@ class RankingStore:
         conn.row_factory = sqlite3.Row
         return conn
 
-    def fetch_snapshot_sync(self) -> list[AccountRow]:
+    def fetch_snapshot_sync(self, match_id: int | None = None) -> list[AccountRow]:
+        # 榜单只算「当前正在进行的那场比赛」的选手。
+        # 以前不按比赛过滤，所有比赛的人混在一张榜上，分数互相串。
+        if match_id is None:
+            return []
         conn = self._connect()
         try:
-            rows = conn.execute(SNAPSHOT_SQL).fetchall()
+            rows = conn.execute(SNAPSHOT_SQL, (match_id,)).fetchall()
         finally:
             conn.close()
         return [
@@ -85,6 +89,6 @@ class RankingStore:
             for row in rows
         ]
 
-    async def fetch_snapshot(self) -> list[AccountRow]:
+    async def fetch_snapshot(self, match_id: int | None = None) -> list[AccountRow]:
         """放到线程池执行，别让 sqlite 的同步 IO 堵住事件循环。"""
-        return await asyncio.to_thread(self.fetch_snapshot_sync)
+        return await asyncio.to_thread(self.fetch_snapshot_sync, match_id)

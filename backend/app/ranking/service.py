@@ -33,9 +33,16 @@ def now_iso() -> str:
 
 
 class RankingService:
-    def __init__(self, store: RankingStore, config: RankingConfig) -> None:
+    def __init__(
+        self,
+        store: RankingStore,
+        config: RankingConfig,
+        match_id_provider=None,
+    ) -> None:
         self._store = store
         self._config = config
+        # 当前进行中的比赛 id：由主应用注入，榜单永远只统计这一场
+        self._match_id_provider = match_id_provider or (lambda: None)
         self._lock = asyncio.Lock()
         self._payload: dict | None = None
         self._version: str = ""
@@ -49,11 +56,18 @@ class RankingService:
     def notify(self) -> None:
         self._wake.set()
 
+    def invalidate(self) -> None:
+        """换场 / 结束后立刻作废旧榜单，下一次读取按新比赛重算。"""
+        self._payload = None
+        self._version = ""
+        self._refreshed_at = 0.0
+        self._wake.set()
+
     # ---- 核心：重算一次榜单 ----
     async def refresh(self) -> tuple[dict, str]:
         async with self._lock:
             started = time.perf_counter()
-            rows = await self._store.fetch_snapshot()
+            rows = await self._store.fetch_snapshot(self._match_id_provider())
             items = [item.to_api() for item in rank_accounts(rows)][: self._config.max_limit]
             version = hashlib.sha1(
                 json.dumps(items, separators=(",", ":"), ensure_ascii=False).encode("utf-8")

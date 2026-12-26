@@ -61,7 +61,14 @@ db.初始化()
 # 排行榜：只读同一个 SQLite，定时把榜单推给 /ws/ranking
 榜单配置 = replace(RankingConfig.from_env(), db_path=str(db.数据库文件))
 榜单存储 = RankingStore(榜单配置.db_path)
-榜单服务 = RankingService(榜单存储, 榜单配置)
+
+
+def _排行榜比赛id() -> int | None:
+    """榜单只算当前这场比赛；还没开赛就返回空榜。"""
+    return 当前比赛id
+
+
+榜单服务 = RankingService(榜单存储, 榜单配置, match_id_provider=_排行榜比赛id)
 榜单推送 = RankingHub(send_timeout_seconds=榜单配置.send_timeout_seconds)
 
 
@@ -341,13 +348,26 @@ def _载比赛状态():
         if not 回合事件id:
             回合事件id = [e.id for e in 事件列表()[: max(1, 引擎.总回合数)]]
         if 引擎.状态 == "RUNNING":
-            _启动回放(引擎.回合序号, max(10, 引擎.剩余毫秒() // 1000))
+            # 关键：按「整个回合的时长」启动回放，再快进到已经走过的比例，
+            # 这样重启后行情停在上次那一刻，剩下的行情刚好够跑完剩余的回合时间，
+            # 而不是从事件开头重新播一遍（价格会突然跳回去）。
+            总秒 = max(10, 引擎.回合毫秒 // 1000)
+            剩余秒 = max(1, 引擎.剩余毫秒() // 1000)
+            进度 = max(0.0, min(1.0, 1 - 剩余秒 / 总秒))
+            _启动回放(引擎.回合序号, 总秒)
+            try:
+                行情服务.engine.seek(进度)
+                _同步行情()
+            except (ValueError, ZeroDivisionError):
+                pass
         elif 休市暂停:
             # 休市期间重启：行情要停在存档那一刻的价位，而不是空白或从头开始
-            _启动回放(引擎.回合序号, max(10, 引擎.剩余毫秒() // 1000))
+            总秒 = max(10, 引擎.回合毫秒 // 1000)
+            剩余秒 = max(1, 引擎.剩余毫秒() // 1000)
+            进度 = max(0.0, min(1.0, 1 - 剩余秒 / 总秒))
+            _启动回放(引擎.回合序号, 总秒)
             try:
-                进度 = 1 - 引擎.剩余毫秒() / 引擎.回合毫秒
-                行情服务.engine.seek(max(0.0, min(1.0, 进度)))
+                行情服务.engine.seek(进度)
                 行情服务.engine.pause()
                 _同步行情()
             except (ValueError, ZeroDivisionError):
@@ -516,17 +536,15 @@ async def 服务器出错(_: Request, e: Exception):
 def 认人(authorization: str | None = Header(None)) -> sqlite3.Row:
     """统一 JWT 认证：管理端和选手端签发的 token 都能用。
 
-    参数名必须是英文（HTTP 头名只能是 latin-1）。兼容旧 demo 的纯数字 token，
-    方便还没改前端的老页面继续调试。
+    参数名必须是英文（HTTP 头名只能是 latin-1）。
+    只认签到过的 JWT —— 以前兼容「Bearer 纯数字 = 用户 id」，
+    等于谁都能冒充管理员，必须去掉。
     """
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(401, "未登录")
     token = authorization.split(" ", 1)[1].strip()
     try:
-        if token.isdigit():
-            用户id = int(token)
-        else:
-            用户id = int(解JWT(token).get("sub", 0))
+        用户id = int(解JWT(token).get("sub", 0))
     except Exception:  # noqa: BLE001
         raise HTTPException(401, "登录凭证无效")
     c = db.连接()
@@ -534,6 +552,13 @@ def 认人(authorization: str | None = Header(None)) -> sqlite3.Row:
     c.close()
     if 用户 is None:
         raise HTTPException(401, "用户不存在")
+    return 用户
+
+
+def 管理员(用户: sqlite3.Row = Depends(认人)) -> sqlite3.Row:
+    """管理操作只认管理员账号；选手的 token 一律拒绝。"""
+    if str(用户["role"]).lower() != "admin":
+        raise 规则拒绝("FORBIDDEN", "只有管理员可以操作比赛")
     return 用户
 
 
@@ -589,9 +614,12 @@ def _更新账户(c: sqlite3.Connection, user_id: int, 写点: bool = False) -> 
 
 
 def _更新全部账户(写点: bool = False) -> None:
+    """只刷新本场选手的排行榜快照；别的比赛的人由他们自己的比赛刷新。"""
+    if 当前比赛id is None:
+        return
     c = db.连接()
     try:
-        for u in c.execute("SELECT id FROM users WHERE student_no IS NOT NULL AND student_no <> ''"):
+        for u in _参赛选手(c):
             _更新账户(c, u["id"], 写点)
         c.commit()
     finally:
@@ -599,46 +627,44 @@ def _更新全部账户(写点: bool = False) -> None:
 
 
 def _快照起始资产():
+    """记录本场每位选手的回合起点资产（排行榜收益率的分母）。"""
     c = db.连接()
     try:
-        for u in c.execute("SELECT id, cash FROM users").fetchall():
+        for u in _参赛选手(c):
             起始资产[u["id"]] = u["cash"] + 市值(c, u["id"])
     finally:
         c.close()
 
 
 def _参赛选手(c: sqlite3.Connection) -> list[sqlite3.Row]:
-    """当前这场比赛的参赛选手（演示机器人每场都参加）；没绑定比赛时算全部选手。
+    """当前这场比赛报名的选手；没有绑定比赛就没人参赛。
 
-    为什么按比赛取：以前开赛/结算一律操作「所有有学号的人」，
-    第二场比赛一开始就把第一场选手的钱和成绩冲掉了，这就是「比赛控制会干扰」的根。
+    严格按 match_id 取人：开赛、结算、重置、盲盒、榜单都只碰这一场的人，
+    别的比赛（包括已结束的）一律不参与，避免两场比赛互相改数据。
     """
-    条件 = "student_no IS NOT NULL AND student_no <> ''"
     if 当前比赛id is None:
-        return c.execute(f"SELECT id, cash FROM users WHERE {条件}").fetchall()
-    名单 = {
-        r["id"]: r
-        for r in c.execute(
-            f"SELECT id, cash FROM users WHERE {条件} AND match_id = ?",
-            (当前比赛id,),
+        # 没有绑定比赛时（练习场 / 引擎级测试）按全部选手算；
+        # 正式的「开赛」必须先选比赛，所以不会走到这里把别人的比赛清掉。
+        return c.execute(
+            "SELECT id, cash FROM users "
+            "WHERE student_no IS NOT NULL AND student_no <> ''"
         ).fetchall()
-    }
-    for 机器人id in 机器人:
-        行 = c.execute(
-            f"SELECT id, cash FROM users WHERE {条件} AND id = ?", (机器人id,)
-        ).fetchone()
-        if 行 is not None and 行["id"] not in 名单:
-            名单[行["id"]] = 行
-    return list(名单.values())
+    return c.execute(
+        "SELECT id, cash FROM users "
+        "WHERE student_no IS NOT NULL AND student_no <> '' AND match_id = ?",
+        (当前比赛id,),
+    ).fetchall()
 
 
 def _重置选手(c: sqlite3.Connection, ids: list[int]) -> None:
-    """只把这场比赛的选手清回初始状态，别顺手把别的比赛也清了。"""
+    """把这场比赛选手清回统一的开赛资金，别顺手把别的比赛也清了。"""
     if not ids:
         return
+    # 每场都按「系统配置」里的初始资金重新起算，上一场的收益/盲盒加成不会带进来
+    开赛资金 = int(round(_系统配置()["initial_capital"] * 100))
     占位 = ",".join("?" * len(ids))
-    c.execute(f"UPDATE users SET cash = initial_cash, frozen_cash = 0 "
-              f"WHERE id IN ({占位})", ids)
+    c.execute(f"UPDATE users SET cash = ?, initial_cash = ?, frozen_cash = 0 "
+              f"WHERE id IN ({占位})", [开赛资金, 开赛资金, *ids])
     c.execute(f"UPDATE positions SET quantity = 0, available_qty = 0, frozen_qty = 0,"
               f" avg_cost = 0 WHERE user_id IN ({占位})", ids)
     for 表 in ("orders", "round_results", "accounts", "equity_points", "boxes"):
@@ -660,6 +686,34 @@ def _写回比赛进度(status: str | None = None) -> None:
         c.commit()
     except sqlite3.Error:
         pass
+    finally:
+        c.close()
+
+
+def _清理过期比赛() -> None:
+    """服务启动时没有正在进行的比赛：把库里残留的「进行中」改回未开始。
+
+    以前进程被关掉后比赛状态留在 ongoing，页面上好几场都显示进行中，
+    看起来像「几场比赛混在一起」。
+    """
+    c = db.连接()
+    try:
+        c.execute("UPDATE matches SET status = 'pending', current_round = 0 "
+                  "WHERE status = 'ongoing'")
+        c.commit()
+    except sqlite3.Error:
+        pass
+    finally:
+        c.close()
+
+
+def _本场人数() -> int:
+    """当前比赛报名的选手人数（没有比赛就是 0）。"""
+    if 当前比赛id is None:
+        return 0
+    c = db.连接()
+    try:
+        return len(_参赛选手(c))
     finally:
         c.close()
 
@@ -692,10 +746,10 @@ def _记录强制平仓(c, 用户id: int, 回合序号: int) -> None:
     for 仓 in 仓们:
         with 行情锁:
             价 = 行情表.get(仓["symbol"], {}).get("last") or 仓["avg_cost"]
-        c.execute("INSERT INTO orders (user_id, client_order_id, symbol, side, order_type,"
-                  " price, quantity, filled_qty, fee, status, created_at)"
-                  " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                  (用户id, f"FORCED-{回合序号}-{用户id}-{仓['symbol']}-{时间戳}",
+        c.execute("INSERT INTO orders (user_id, match_id, client_order_id, symbol, side,"
+                  " order_type, price, quantity, filled_qty, fee, status, created_at)"
+                  " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (用户id, 当前比赛id, f"FORCED-{回合序号}-{用户id}-{仓['symbol']}-{时间戳}",
                    仓["symbol"], "SELL", "MARKET", 价, 仓["quantity"], 仓["quantity"], 0,
                    "FILLED", 时刻))
         新id = c.execute("SELECT last_insert_rowid() AS i").fetchone()["i"]
@@ -724,9 +778,9 @@ def _结算并推进():
             c.execute("UPDATE positions SET quantity = 0, available_qty = 0, frozen_qty = 0,"
                       " avg_cost = 0 WHERE user_id = ?", (u["id"],))
             c.execute("INSERT OR REPLACE INTO round_results "
-                      "(user_id, round_index, start_equity, end_equity, pnl, forced_close,"
-                      " settled_at, event_id) VALUES (?,?,?,?,?,1,?,?)",
-                      (u["id"], 序号, 起, 终, 终 - 起,
+                      "(user_id, round_index, match_id, start_equity, end_equity, pnl,"
+                      " forced_close, settled_at, event_id) VALUES (?,?,?,?,?,?,1,?,?)",
+                      (u["id"], 序号, 当前比赛id, 起, 终, 终 - 起,
                        datetime.now(北京时间).isoformat(timespec="seconds"),
                        回合事件(序号)["id"]))
         c.commit()
@@ -825,7 +879,14 @@ def _行情线程():
                     if 引擎.状态 == "PAUSED":
                         引擎.继续()
                         if 行情服务.engine.event is None:
-                            _启动回放(引擎.回合序号, max(10, 引擎.剩余毫秒() // 1000))
+                            总秒 = max(10, 引擎.回合毫秒 // 1000)
+                            剩余秒 = max(1, 引擎.剩余毫秒() // 1000)
+                            进度 = max(0.0, min(1.0, 1 - 剩余秒 / 总秒))
+                            _启动回放(引擎.回合序号, 总秒)
+                            try:
+                                行情服务.engine.seek(进度)
+                            except (ValueError, ZeroDivisionError):
+                                pass
                         else:
                             行情服务.engine.resume()
                         日志.append("进入交易时段：行情与回合计时已自动继续")
@@ -854,7 +915,8 @@ def _行情线程():
 
 
 threading.Thread(target=_行情线程, daemon=True).start()
-_载比赛状态()      # 有存档就接着上次的进度；没有就维持「未开始」
+if not _载比赛状态():   # 有存档就接着上次的进度；没有就把残留的「进行中」清干净
+    _清理过期比赛()
 
 
 # ---------------- 比赛状态与控制 ----------------
@@ -872,6 +934,8 @@ def 比赛状态():
         # 比赛控制绑定的是哪场比赛，前端据此回显并禁止误操作别的比赛
         "matchId": 当前比赛id,
         "matchName": _比赛名(当前比赛id),
+        # 本场报名人数：0 人时前端能直接看出来「没人报名」，而不是以为比赛坏了
+        "playerCount": _本场人数(),
         # 是不是因为休市被自动暂停（不是管理员手动暂停），前端据此显示原因
         "pausedByMarket": 休市暂停,
         "simDate": 行情快照.sim_date or ev["date"],   # 模拟日期：T+1 判断用这个，不用真实日期
@@ -891,19 +955,18 @@ class 比赛请求(BaseModel):
 
 
 @app.post("/api/v1/admin/game/practice")
-def 练习模式(请求: 比赛请求 | None = None):
-    """不限时的练习场：能一直买卖、不会自动结算。专门用来熟悉操作。"""
+def 练习模式(请求: 比赛请求 | None = None, _: sqlite3.Row = Depends(管理员)):
+    """不限时的练习场：能一直买卖、不会自动结算。
+
+    练习场不属于任何比赛：不清空选手资金、不写比赛状态、不参与排行榜。
+    正在比赛时不允许进入练习场，免得把选手正在操作的那一场冲掉。
+    """
     global 开赛时刻, 回合事件id, 当前比赛id
     with 账本锁:
-        选择的 = 请求.matchId if 请求 else None
-        if 选择的 is not None:
-            当前比赛id = 选择的
-        c = db.连接()
-        try:
-            _重置选手(c, [u["id"] for u in _参赛选手(c)])
-            c.commit()
-        finally:
-            c.close()
+        if 引擎.状态 in ("RUNNING", "PAUSED"):
+            正在跑 = _比赛名(当前比赛id) or "一场比赛"
+            raise 规则拒绝("MATCH_BUSY", f"「{正在跑}」正在进行，请先结束它再进练习模式")
+        当前比赛id = None
         所有 = 事件列表()
         回合事件id = [所有[0].id] if 所有 else []
         起始资产.clear()
@@ -912,10 +975,9 @@ def 练习模式(请求: 比赛请求 | None = None):
         行情服务.engine.reset()
         引擎.开赛(总回合数=1, 回合毫秒=24 * 3600 * 1000)     # 24 小时，等于不会结束
         _启动回放(1, 3600)
-        _快照起始资产()
-        _更新全部账户(写点=True)
         日志.append("练习模式开始：不限时，可以随便买卖，不会结算")
         _存比赛状态()
+        榜单服务.invalidate()
     return 比赛状态()
 
 
@@ -951,59 +1013,73 @@ def _挑选回合事件(请求: 开赛请求) -> list[str]:
 
 
 def _执行开赛(请求: 开赛请求) -> None:
-    """开赛的内部实现，调用方必须已经拿到账本锁。
+    """开赛的唯一入口，调用方必须已经拿到账本锁。
 
-    单独的「开始比赛」接口和「到点自动开赛」后台任务都走这里，
-    两边的开赛行为（重置选手、发盲盒、写回比赛状态）就不会分叉。
+    规则（按顺序检查，任何一条不满足都直接拒绝，不会留下半开的比赛）：
+    1. 同一时间只允许一场比赛在跑；换场必须先结束当前这场；
+    2. 必须明确选择比赛，已结束的比赛不能重新开；
+    3. 这场比赛至少要有 1 位报名选手，否则开盘没人参与。
     """
     global 开赛时刻, 回合事件id, 当前比赛id
     if not 10 <= 请求.seconds <= 43200:
         raise 规则拒绝("INVALID_ROUND_SECONDS", "每回合时长必须在 10 秒到 12 小时之间")
+    if 引擎.状态 in ("RUNNING", "PAUSED"):
+        正在跑 = _比赛名(当前比赛id) or "一场比赛"
+        raise 规则拒绝(
+            "MATCH_BUSY",
+            f"比赛「{正在跑}」正在进行，请先在比赛控制里结束它，再开下一场",
+        )
+    if 请求.matchId is None:
+        raise 规则拒绝("MATCH_REQUIRED", "请先选择这场比赛再开始，不能开一场不属于任何比赛的局")
     事件序 = _挑选回合事件(请求)
-    if 请求.matchId is not None:
-        c = db.连接()
-        try:
-            比赛 = c.execute("SELECT id FROM matches WHERE id = ?",
-                             (请求.matchId,)).fetchone()
-        finally:
-            c.close()
+    c = db.连接()
+    try:
+        比赛 = c.execute("SELECT id, name, status, invite_code FROM matches WHERE id = ?",
+                         (请求.matchId,)).fetchone()
         if 比赛 is None:
             raise 规则拒绝("MATCH_NOT_FOUND", "要载入的比赛不存在")
-    当前比赛id = 请求.matchId
+        if 比赛["status"] == "finished":
+            raise 规则拒绝("MATCH_FINISHED", "这场比赛已经结束，不能重复开赛，请新建一场")
+        选手ids = [r["id"] for r in c.execute(
+            "SELECT id FROM users WHERE student_no IS NOT NULL AND student_no <> ''"
+            " AND match_id = ?", (请求.matchId,)).fetchall()]
+        if not 选手ids:
+            raise 规则拒绝(
+                "NO_PLAYERS",
+                f"比赛「{比赛['name']}」还没有选手报名（邀请码 {比赛['invite_code']}），"
+                "请把邀请码发给选手，登录后即可参赛",
+            )
+        # 同一时间只能有一场进行中：库里残留的「进行中」全部改回未开始
+        c.execute("UPDATE matches SET status = 'pending', current_round = 0 "
+                  "WHERE status = 'ongoing' AND id <> ?", (请求.matchId,))
+        当前比赛id = 请求.matchId
+        _重置选手(c, 选手ids)
+        _发放盲盒(c, 选手ids, 当前比赛id)
+        c.commit()
+    finally:
+        c.close()
     回合事件id = 事件序
     起始资产.clear()
     开赛时刻 = datetime.now(北京时间).isoformat(timespec="seconds")
     日志.clear()
     行情服务.engine.reset()
     引擎.开赛(总回合数=请求.rounds, 回合毫秒=max(10, 请求.seconds) * 1000)
-    c = db.连接()
-    try:
-        # 只重置这场比赛自己的选手，别的比赛不受影响
-        选手ids = [u["id"] for u in _参赛选手(c)]
-        _重置选手(c, 选手ids)
-        # 开赛即发放盲盒：每人一张，选手在大厅点开才生效
-        _发放盲盒(c, 选手ids, 当前比赛id)
-        c.commit()
-    finally:
-        c.close()
-    if 当前比赛id is not None:
-        _写回比赛进度("ongoing")
+    _写回比赛进度("ongoing")
     _启动回放(1, 请求.seconds)
     _快照起始资产()
     _更新全部账户(写点=True)
-    比赛名 = _比赛名(当前比赛id)
     日志.append(
-        f"比赛开始：共 {请求.rounds} 回合，每回合 {请求.seconds} 秒"
-        + (f"，比赛「{比赛名}」" if 比赛名 else "")
+        f"比赛「{比赛['name']}」开始：{len(选手ids)} 位选手，"
+        f"共 {请求.rounds} 回合，每回合 {请求.seconds} 秒"
     )
     日志.append(f"第 1 回合：{当前事件()['title']}")
-    if 选手ids:
-        日志.append(f"已向 {len(选手ids)} 位选手发放盲盒，可在大厅开启")
+    日志.append(f"已向 {len(选手ids)} 位选手发放盲盒，可在大厅开启")
     _存比赛状态()
+    榜单服务.invalidate()      # 换场后旧榜单立刻作废，别把上一场的人留在榜上
 
 
 @app.post("/api/v1/admin/game/start")
-def 开始比赛(请求: 开赛请求):
+def 开始比赛(请求: 开赛请求, _: sqlite3.Row = Depends(管理员)):
     """管理员配置回合数和每回合秒数；行情从对应历史事件真实回放。"""
     with 账本锁:
         _执行开赛(请求)
@@ -1011,7 +1087,7 @@ def 开始比赛(请求: 开赛请求):
 
 
 @app.post("/api/v1/admin/game/pause")
-def 暂停():
+def 暂停(_: sqlite3.Row = Depends(管理员)):
     with 账本锁:
         if not 引擎.暂停():
             raise 规则拒绝("ROUND_NOT_RUNNING", "当前不是进行中状态")
@@ -1025,7 +1101,7 @@ def 暂停():
 
 
 @app.post("/api/v1/admin/game/resume")
-def 继续():
+def 继续(_: sqlite3.Row = Depends(管理员)):
     with 账本锁:
         if not 引擎.继续():
             raise 规则拒绝("ROUND_NOT_RUNNING", "当前不是暂停状态")
@@ -1039,7 +1115,7 @@ def 继续():
 
 
 @app.post("/api/v1/admin/game/skip")
-def 跳过本回合():
+def 跳过本回合(_: sqlite3.Row = Depends(管理员)):
     with 账本锁:
         if 引擎.状态 not in ("RUNNING", "PAUSED"):
             raise 规则拒绝("ROUND_NOT_RUNNING", "比赛还没开始")
@@ -1049,7 +1125,7 @@ def 跳过本回合():
 
 
 @app.post("/api/v1/admin/game/settle")
-def 结算整场():
+def 结算整场(_: sqlite3.Row = Depends(管理员)):
     """立刻结束整场比赛：先结算当前回合，之后不再开新回合计。
 
     小技巧：把「总回合数」改成「当前回合」，结算完引擎就认为已经到最后一回合，
@@ -1065,7 +1141,7 @@ def 结算整场():
 
 
 @app.post("/api/v1/admin/game/end")
-def 结束锁定():
+def 结束锁定(_: sqlite3.Row = Depends(管理员)):
     """结束并锁定：不解算、不平仓，只是把门关上，账停在当前状态。"""
     with 账本锁:
         if not 引擎.锁定():
@@ -1074,6 +1150,7 @@ def 结束锁定():
         日志.append("管理员结束并锁定比赛，之后不再接受下单")
         _写回比赛进度("finished")
         _存比赛状态()
+        榜单服务.invalidate()
     return 比赛状态()
 
 
@@ -1124,7 +1201,10 @@ def _定时开赛线程():
                 _执行开赛(请求)
                 日志.append(f"到达开始时间，比赛「{比赛['name']}」已自动开赛")
         except 规则拒绝 as e:
-            # 数据不全（比如可用历史事件不够）就关掉自动开赛，并在日志里说清楚原因
+            # 没人报名 / 另一场正在跑：这场先等着，不关开关也不刷屏；
+            # 其他错误（事件不够等）说明配置有问题，关掉自动开赛并在日志里说清楚。
+            if e.code in ("NO_PLAYERS", "MATCH_BUSY", "MATCH_REQUIRED"):
+                continue
             try:
                 日志.append(f"自动开赛失败（{e.code}）：{e.message}")
                 if 比赛 is not None:
@@ -1219,6 +1299,16 @@ def 选手登录(请求: 选手登录请求):
             c.commit()
             行 = c.execute("SELECT * FROM users WHERE student_no = ?", (学号,)).fetchone()
         else:
+            # 一个学号只能属于一场比赛：已经报名了别的比赛就不许悄悄改绑，
+            # 否则同一批选手会在两场比赛之间来回跳，成绩和资金全乱。
+            if 行["match_id"] and 行["match_id"] != 比赛["id"]:
+                旧 = c.execute("SELECT name, status FROM matches WHERE id = ?",
+                              (行["match_id"],)).fetchone()
+                if 旧 is not None and 旧["status"] in ("pending", "ongoing"):
+                    raise 规则拒绝(
+                        "ALREADY_IN_MATCH",
+                        f"该学号已报名比赛「{旧['name']}」，不能同时参加多场比赛",
+                    )
             c.execute(
                 "UPDATE users SET name = ?, nickname = ?, match_id = ? WHERE id = ?",
                 (姓名, 昵称, 比赛["id"], 行["id"]),
@@ -1545,6 +1635,8 @@ def _下单(c: sqlite3.Connection, 用户id: int, 请求: 下单请求) -> dict:
         raise 规则拒绝("INVALID_PRICE", "限价单必须给 price")
 
     用户 = c.execute("SELECT * FROM users WHERE id = ?", (用户id,)).fetchone()
+    if 当前比赛id is not None and 用户["match_id"] != 当前比赛id:
+        raise 规则拒绝("NOT_IN_MATCH", "当前进行的是另一场比赛，你不能在这里下单")
     仓 = 取持仓(c, 用户id, 请求.symbol)
     可用现金 = 用户["cash"] - 用户["frozen_cash"]
     费率表 = _用户费率(用户id)
@@ -1557,10 +1649,10 @@ def _下单(c: sqlite3.Connection, 用户id: int, 请求: 下单请求) -> dict:
         # 挂单：钱（或股）先锁住，但现金和持股总数都不动 —— 只是"不能再拿去用"。
         冻结 = _冻结额(限价, 请求.quantity, 费率表) if 请求.side == "BUY" else 0
         try:
-            c.execute("INSERT INTO orders (user_id, client_order_id, symbol, side, order_type,"
-                      " price, quantity, fee, frozen_amount, status, created_at)"
-                      " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                      (用户id, 请求.clientOrderId, 请求.symbol, 请求.side, 请求.type,
+            c.execute("INSERT INTO orders (user_id, match_id, client_order_id, symbol, side,"
+                      " order_type, price, quantity, fee, frozen_amount, status, created_at)"
+                      " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (用户id, 当前比赛id, 请求.clientOrderId, 请求.symbol, 请求.side, 请求.type,
                        限价, 请求.quantity, 0, 冻结, "PENDING",
                        datetime.now(北京时间).isoformat(timespec="seconds")))
             新id = c.execute("SELECT last_insert_rowid() AS i").fetchone()["i"]
@@ -1592,10 +1684,10 @@ def _下单(c: sqlite3.Connection, 用户id: int, 请求: 下单请求) -> dict:
         新可卖 = 仓["available_qty"] - 请求.quantity
 
     try:
-        c.execute("INSERT INTO orders (user_id, client_order_id, symbol, side, order_type,"
-                  " price, quantity, filled_qty, fee, status, created_at)"
-                  " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                  (用户id, 请求.clientOrderId, 请求.symbol, 请求.side, 请求.type,
+        c.execute("INSERT INTO orders (user_id, match_id, client_order_id, symbol, side,"
+                  " order_type, price, quantity, filled_qty, fee, status, created_at)"
+                  " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (用户id, 当前比赛id, 请求.clientOrderId, 请求.symbol, 请求.side, 请求.type,
                    限价, 请求.quantity, 请求.quantity, 费.合计, "FILLED",
                    datetime.now(北京时间).isoformat(timespec="seconds")))
         新id = c.execute("SELECT last_insert_rowid() AS i").fetchone()["i"]
@@ -1619,6 +1711,10 @@ def 查委托(status: str | None = None, page: int = 1, pageSize: int = 20,
     """委托列表。契约里有分页，前端列表页直接用。"""
     page, pageSize = max(1, page), min(100, max(1, pageSize))
     条件, 参数 = "user_id = ?", [用户["id"]]
+    if 用户["match_id"] is not None:
+        # 只看这场比赛自己的委托，换场后旧场次的单不会混进来
+        条件 += " AND match_id = ?"
+        参数.append(用户["match_id"])
     if status:
         条件 += " AND status = ?"
         参数.append(status)
@@ -1657,6 +1753,9 @@ def 成交明细(symbol: str | None = None, page: int = 1, pageSize: int = 20,
     """
     page, pageSize = max(1, page), min(100, max(1, pageSize))
     条件, 参数 = "user_id = ? AND status = 'FILLED'", [用户["id"]]
+    if 用户["match_id"] is not None:
+        条件 += " AND match_id = ?"
+        参数.append(用户["match_id"])
     if symbol:
         条件 += " AND symbol = ?"
         参数.append(symbol)
@@ -1893,8 +1992,12 @@ def 我的成绩(用户: sqlite3.Row = Depends(认人)):
     c = db.连接()
     try:
         用户 = c.execute("SELECT * FROM users WHERE id = ?", (用户["id"],)).fetchone()
-        行们 = c.execute("SELECT * FROM round_results WHERE user_id = ? ORDER BY round_index",
-                        (用户["id"],)).fetchall()
+        条件, 参数 = "user_id = ?", [用户["id"]]
+        if 用户["match_id"] is not None:
+            条件 += " AND match_id = ?"
+            参数.append(用户["match_id"])
+        行们 = c.execute(f"SELECT * FROM round_results WHERE {条件} ORDER BY round_index",
+                        参数).fetchall()
         总 = 用户["cash"] + 市值(c, 用户["id"])
         return 成功({
             "rounds": [{"roundIndex": r["round_index"],
@@ -1931,33 +2034,46 @@ def _csv文本(表头: list[str], 行们: list[list]) -> str:
 
 
 @app.get("/api/v1/admin/export")
-def 导出成绩(type: str = "results"):
-    """导出 CSV。中文不乱码靠两点：utf-8-sig（带 BOM）+ CRLF 换行。"""
+def 导出成绩(type: str = "results", matchId: int | None = None,
+            _: sqlite3.Row = Depends(管理员)):
+    """导出 CSV。中文不乱码靠两点：utf-8-sig（带 BOM）+ CRLF 换行。
+
+    matchId 不传就导出当前正在进行的这场比赛；成绩/成交/委托都按场次过滤，
+    不会把别的比赛的记录混进同一个文件。
+    """
     类型 = (type or "results").lower()
+    场次 = 当前比赛id if matchId is None else matchId
     c = db.连接()
     try:
         if 类型 == "results":
             表头 = ["回合", "学号", "昵称", "事件", "期初资产(元)", "期末资产(元)",
                     "盈亏(元)", "收益率", "强制平仓", "结算时刻"]
+            条件, 参数 = ("WHERE r.match_id = ?", [场次]) if 场次 is not None else ("", [])
             行们 = [[r["round_index"], r["student_no"], r["nickname"],
                      回合事件(r["round_index"])["title"],
                      _元(r["start_equity"]), _元(r["end_equity"]), _元(r["pnl"]),
                      f"{r['pnl'] / r['start_equity'] * 100:.2f}%" if r["start_equity"] else "0.00%",
                      "是" if r["forced_close"] else "否", r["settled_at"] or ""]
                     for r in c.execute(
-                        "SELECT r.*, u.student_no, u.nickname FROM round_results r "
-                        "JOIN users u ON u.id = r.user_id "
-                        "ORDER BY r.round_index, r.user_id").fetchall()]
+                        f"SELECT r.*, u.student_no, u.nickname FROM round_results r "
+                        f"JOIN users u ON u.id = r.user_id {条件} "
+                        f"ORDER BY r.round_index, r.user_id", 参数).fetchall()]
 
         elif 类型 in ("trades", "orders"):
             成交 = 类型 == "trades"
-            条件 = "WHERE o.status = 'FILLED'" if 成交 else ""
+            条件们, 参数 = [], []
+            if 成交:
+                条件们.append("o.status = 'FILLED'")
+            if 场次 is not None:
+                条件们.append("o.match_id = ?")
+                参数.append(场次)
+            条件 = ("WHERE " + " AND ".join(条件们)) if 条件们 else ""
             表头 = ["订单号", "学号", "昵称", "代码", "名称", "方向", "类型",
                     "价格(元)", "数量", "已成交", "状态", "费用合计(元)", "创建时间"]
             行们 = []
             for r in c.execute(
                     f"SELECT o.*, u.student_no, u.nickname FROM orders o "
-                    f"JOIN users u ON u.id = o.user_id {条件} ORDER BY o.id").fetchall():
+                    f"JOIN users u ON u.id = o.user_id {条件} ORDER BY o.id", 参数).fetchall():
                 行们.append([
                     r["order_id"], r["student_no"], r["nickname"], r["symbol"],
                     行情表.get(r["symbol"], {}).get("name", r["symbol"]),
@@ -2039,16 +2155,10 @@ th{color:#8a8780;font-weight:400}
         <span id="ev" style="font-size:13px;color:#8a8780;margin-left:8px"></span>
         <span id="build" style="font-size:11px;color:#c0bdb4;margin-left:8px"></span>
       </div>
-      <div>
-        <button id="btnPractice" onclick="练习()" style="border-color:#a8d5c5;color:#0f6e56">练习模式（不限时，随时能买）</button>
-        <button id="btnStart" onclick="控制('start')">正式比赛（3 回合 × 2 分钟）</button>
-        <button id="btnPause" onclick="控制('pause')">暂停</button>
-        <button id="btnResume" onclick="控制('resume')">继续</button>
-        <button id="btnSkip" onclick="控制('skip')">跳过本回合</button>
-        <button onclick="location.href='/api/v1/admin/export?type=results'"
-                style="border-color:#cfc3ae;color:#8a6d3b">导出成绩 CSV</button>
-        <button onclick="location.href='/api/v1/admin/export?type=trades'"
-                style="border-color:#cfc3ae;color:#8a6d3b">导出成交 CSV</button>
+      <div style="font-size:12px;color:#8a6d3b;background:#fdf6e3;border:1px solid #efe0b8;
+                  border-radius:8px;padding:6px 10px;line-height:1.6">
+        这里只做展示。开赛 / 暂停 / 导出请到管理端页面操作（需管理员登录），
+        后端 8000 端口不要暴露给选手。
       </div>
     </div>
     <div id="bar"><div id="fill"></div></div>
