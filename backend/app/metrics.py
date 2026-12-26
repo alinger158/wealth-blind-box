@@ -178,17 +178,19 @@ class 监控器类:
             return []
         return [dict(行) for 行 in 行们]
 
-    def _读接口(self, 天: str) -> list[dict]:
+    def _读接口(self, 天: str, 上限: int | None = 10) -> list[dict]:
         import db
 
         try:
             c = db.连接()
             try:
-                行们 = c.execute(
+                语句 = (
                     "SELECT path, count, ms, errors FROM traffic_endpoints "
-                    "WHERE day = ? ORDER BY count DESC LIMIT 10",
-                    (天,),
-                ).fetchall()
+                    "WHERE day = ? ORDER BY count DESC"
+                )
+                if 上限:
+                    语句 += f" LIMIT {int(上限)}"
+                行们 = c.execute(语句, (天,)).fetchall()
             finally:
                 c.close()
         except Exception:  # noqa: BLE001
@@ -202,6 +204,34 @@ class 监控器类:
             }
             for 行 in 行们
         ]
+
+    def 接口明细(self, 看哪天: str | None = None) -> list[dict]:
+        """导出用：某天全部接口（不截断成前 10）。今天走内存，历史走库。"""
+        天 = _今天()
+        目标 = 看哪天 or 天
+        if 目标 == 天:
+            with self._锁:
+                表 = {
+                    路径: dict(数据)
+                    for 路径, 数据 in self._日接口.get(天, {}).items()
+                }
+            if 表:
+                return sorted(
+                    (
+                        {
+                            "path": 路径,
+                            "count": 数据["count"],
+                            "avgMs": round(数据["ms"] / 数据["count"], 1)
+                            if 数据["count"]
+                            else 0,
+                            "errors": 数据["errors"],
+                        }
+                        for 路径, 数据 in 表.items()
+                    ),
+                    key=lambda x: x["count"],
+                    reverse=True,
+                )
+        return self._读接口(目标, 上限=None)
 
     # ---------- 落库 ----------
 

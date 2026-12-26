@@ -58,20 +58,25 @@
       <template #header>
         <div class="block-head">
           <span>接口调用（按次数排序）</span>
-          <el-select
-            v-model="选择日"
-            size="small"
-            style="width: 150px"
-            @change="load"
-          >
-            <el-option label="今天" value="" />
-            <el-option
-              v-for="day in 历史日期"
-              :key="day"
-              :label="day"
-              :value="day"
-            />
-          </el-select>
+          <div class="head-actions">
+            <el-button size="small" :loading="导出中" @click="handleExport('endpoints')">
+              导出 CSV
+            </el-button>
+            <el-select
+              v-model="选择日"
+              size="small"
+              style="width: 150px"
+              @change="load"
+            >
+              <el-option label="今天" value="" />
+              <el-option
+                v-for="day in 历史日期"
+                :key="day"
+                :label="day"
+                :value="day"
+              />
+            </el-select>
+          </div>
         </div>
       </template>
       <el-table :data="data.endpoints" border stripe size="small" empty-text="这天没有调用记录">
@@ -93,6 +98,9 @@
       <template #header>
         <div class="block-head">
           <span>每日历史（最近 30 天，存在数据库里）</span>
+          <el-button size="small" :loading="导出中" @click="handleExport('daily')">
+            导出 CSV
+          </el-button>
         </div>
       </template>
       <el-table :data="历史倒序" border stripe size="small" empty-text="还没有历史数据">
@@ -112,8 +120,9 @@
 
 <script setup>
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { ElMessage } from 'element-plus'
 
-import { fetchOverview } from '../api/monitor'
+import { fetchOverview, exportMonitor } from '../api/monitor'
 
 const 更新时间 = ref('')
 const 选择日 = ref('')
@@ -195,6 +204,27 @@ function 可见时才刷新() {
   load()
 }
 
+const 导出中 = ref(false)
+
+async function handleExport(kind) {
+  导出中.value = true
+  try {
+    const blob = await exportMonitor(kind, kind === 'endpoints' ? 选择日.value : '')
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download =
+      kind === 'daily'
+        ? '监控-每日汇总.csv'
+        : `监控-接口明细-${选择日.value || data.today}.csv`
+    link.click()
+    URL.revokeObjectURL(url)
+    ElMessage.success('已导出')
+  } finally {
+    导出中.value = false
+  }
+}
+
 onMounted(() => {
   load()
   timer = setInterval(可见时才刷新, 3000)
@@ -223,6 +253,12 @@ onUnmounted(() => {
   font-size: 12px;
   font-weight: 400;
   color: #909399;
+}
+
+.head-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
 }
 
 .cards {
